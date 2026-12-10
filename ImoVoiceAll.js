@@ -29,7 +29,7 @@ setInterval(function () {
             if(ArrBan[index]=='ignore'){iIgnor()}
         }
   
-},17500)
+},9500)
 
 
 function BanD(){
