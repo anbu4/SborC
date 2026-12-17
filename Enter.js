@@ -6,19 +6,22 @@
     id: "A",
     ban: "Q",
     teg: "G",
-    extra: "S"
+    extra: "S",
+    color: "S"
   };
   const SKIP_HEADER = true;
   const SHEET_NUMBER = 0;
   const IGNORE_TEXT = "Not meeting the punish requirements";
   const PUNISH_COLOR = 0;
+  const PUNISH_COLOR_RE = /red|красн/i;
   const DB_NAME = "MyDB";
   const DB_KEY = "table";
   const AUTO_DELAY_MIN_MS = 14000;
   const AUTO_DELAY_MAX_MS = 25000;
   const PUNISH_OK_WAIT_MS = 5000;
   const TOGGLE_KEY_CODE = "Backslash";
-  const CONFIRM_MS = 1000;
+  const SECRET = "zebo.";
+  const CONFIRM_MS = 3000;
   const CASE_SCROLL_SELECTOR = "";
   const CASE_SCROLL_STEP = .85;
   const MODES = {
@@ -209,7 +212,7 @@
   let busy = false;
   let autoMode = false;
   let autoTimer = null;
-  let mode = MODES[localStorage.getItem("mh_mode3")] ? localStorage.getItem("mh_mode3") : "min";
+  let mode = "min";
   let armedId = null;
   let armedTimer = null;
   let delayMin = storedMs("mh_delay_min", AUTO_DELAY_MIN_MS);
@@ -223,28 +226,81 @@
   const sec = ms => +(ms / 1000).toFixed(1);
   const randomDelay = () => Math.round(delayMin + Math.random() * (delayMax - delayMin));
   const delayText = () => (delayMin === delayMax ? sec(delayMin) : sec(delayMin) + "–" + sec(delayMax)) + " с";
-  function lookup(id) {
-    if (!table || id == null) return null;
-    const i = table.ids.indexOf(norm(id));
-    if (i === -1) return null;
-    return {
-      ban: norm(table.ban[i]),
-      teg: norm(table.teg[i]),
-      extra: norm(table.extra[i])
-    };
+  function rowsFor(id) {
+    if (!table || id == null) return [];
+    const key = norm(id);
+    const out = [];
+    const colorSrc = table.color || (COLUMNS.color && COLUMNS.color === COLUMNS.extra ? table.extra : null);
+    for (let i = 0; i < table.ids.length; i++) {
+      if (table.ids[i] === key) {
+        out.push({
+          ban: norm(table.ban[i]),
+          teg: norm(table.teg[i]),
+          extra: norm(table.extra[i]),
+          color: colorSrc ? norm(colorSrc[i]) : ""
+        });
+      }
+    }
+    return out;
   }
-    const SECRET = "zebo.";
-  function suggestion(row) {
+  const COLOR_WORDS = [ "Red", "Orange", "Yellow", "Green", "Blue", "Purple", "Grey", "Gray", "Black" ];
+  function rowColor(row) {
+    if (!row.color) return "";
+    for (const w of COLOR_WORDS) {
+      if (new RegExp("\\b" + w + "\\b", "i").test(row.color)) return w;
+    }
+    return "";
+  }
+  function rowSuggestion(row) {
     if (!row) return {
       type: "none"
     };
     if (row.ban === "" || row.ban.includes(IGNORE_TEXT)) return {
       type: "ignore"
     };
+    const color = rowColor(row);
+    if (!color) return {
+      type: "ignore"
+    };
     return {
       type: "punish",
-      reason: row.ban.split(",").at(-1).trim()
+      reason: row.ban.split(",").at(-1).trim(),
+      color: color
     };
+  }
+  function suggestion(id) {
+    const rows = rowsFor(id);
+    if (!rows.length) return {
+      type: "none"
+    };
+    for (const r of rows) {
+      const s = rowSuggestion(r);
+      if (s.type === "punish") return s;
+    }
+    return {
+      type: "ignore"
+    };
+  }
+  function infoLines(id) {
+    const rows = rowsFor(id);
+    if (!rows.length) return [ "Нет в таблице" ];
+    if (rows.length === 1) {
+      const r = rows[0];
+      const out = [ "Ban: " + (r.ban || "—"), "Teg: " + (r.teg || "—"), "S: " + (r.extra || "—") ];
+      const c = rowColor(r);
+      if (c) out.push("Цвет: " + c);
+      return out;
+    }
+    const lines = [ "Записей: " + rows.length ];
+    rows.forEach((r, k) => {
+      const mark = rowSuggestion(r).type === "punish" ? "БАН" : "игнор";
+      lines.push(k + 1 + ") [" + mark + "] Ban: " + (r.ban || "—"));
+      let extra = "   Teg: " + (r.teg || "—") + " | S: " + (r.extra || "—");
+      const c = rowColor(r);
+      if (c) extra += " | Цвет: " + c;
+      lines.push(extra);
+    });
+    return lines;
   }
   const panel = document.createElement("div");
   Object.assign(panel.style, {
@@ -328,10 +384,9 @@
       return;
     }
     if (mode === "min") {
-      const r = lookup(currentId);
       head.style.display = "none";
       panel.style.borderColor = armedId !== null && norm(armedId) === norm(currentId) ? "orange" : "#888";
-      body.textContent = [ "ID: " + (currentId ?? "—"), "Ban: " + (r?.ban || "—"), "Teg: " + (r?.teg || "—"), "S: " + (r?.extra || "—") ].join("\n");
+      body.textContent = [ "ID: " + (currentId ?? "—"), ...infoLines(currentId) ].join("\n");
       return;
     }
     if (currentId == null) {
@@ -339,11 +394,10 @@
       title.textContent = "Ждём кейс…";
       return;
     }
-    const row = lookup(currentId);
-    const s = suggestion(row);
+    const s = suggestion(currentId);
     dot.style.background = s.type === "none" ? "grey" : s.type === "ignore" ? "green" : "red";
     title.textContent = "ID: " + currentId;
-    const lines = row ? [ "Ban: " + (row.ban || "—"), "Teg: " + (row.teg || "—"), "S: " + (row.extra || "—") ] : [ "Нет в таблице" ];
+    const lines = infoLines(currentId);
     lines.push("");
     if (mode === "soft") {
       lines.push("Enter → Ignore");
@@ -360,6 +414,23 @@
     if (mode !== "soft") lines.push("Авто: " + (autoMode ? "ВКЛ (" + delayText() + ")" : "выкл"));
     body.textContent = lines.join("\n");
   }
+  async function findColorColumn(buf) {
+    const letters = [];
+    for (let i = 0; i < 52; i++) letters.push(i < 26 ? String.fromCharCode(65 + i) : "A" + String.fromCharCode(39 + i));
+    const skip = new Set([ COLUMNS.id, COLUMNS.ban, COLUMNS.teg, COLUMNS.extra ]);
+    const re = new RegExp("\\b(" + COLOR_WORDS.join("|") + ")\\b", "i");
+    const all = await readColumns(buf, letters);
+    let best = "", bestN = 0;
+    all.forEach((col, k) => {
+      if (skip.has(letters[k])) return;
+      const n = col.filter(v => v != null && re.test(String(v))).length;
+      if (n > bestN) {
+        bestN = n;
+        best = letters[k];
+      }
+    });
+    return best;
+  }
   function showFilePicker() {
     const input = document.createElement("input");
     input.type = "file";
@@ -371,15 +442,27 @@
       if (!file) return;
       setStatus("Читаю " + file.name + "…");
       try {
-        const [ids, ban, teg, extra] = await readColumns(await file.arrayBuffer(), [ COLUMNS.id, COLUMNS.ban, COLUMNS.teg, COLUMNS.extra ]);
+        const buf = await file.arrayBuffer();
+        let colorLetter = COLUMNS.color;
+        if (!colorLetter) colorLetter = await findColorColumn(buf);
+        const cols = [ COLUMNS.id, COLUMNS.ban, COLUMNS.teg, COLUMNS.extra ];
+        const known = cols.indexOf(colorLetter);
+        if (colorLetter && known === -1) cols.push(colorLetter);
+        const res = await readColumns(buf, cols);
+        const [ids, ban, teg, extra] = res;
+        const color = !colorLetter ? null : known !== -1 ? res[known] : res[4];
         table = {
           ids: ids.map(norm),
           ban: ban,
           teg: teg,
-          extra: extra
+          extra: extra,
+          color: color,
+          colorCol: colorLetter || ""
         };
         await saveTable(table);
-        setStatus("Загружено строк: " + ids.length);
+        render();
+        status.textContent = "Загружено строк: " + ids.length + (colorLetter ? ", цвет: столбец " + colorLetter : ", столбец цвета не найден");
+        status.style.color = colorLetter ? "#555" : "#c00";
         render();
       } catch (e) {
         setStatus("Ошибка: " + e.message, true);
@@ -399,7 +482,7 @@
   function scheduleAuto() {
     clearTimeout(autoTimer);
     if (!autoMode || mode === "soft" || mode === "min" || currentId == null || currentDone) return;
-    const s = suggestion(lookup(currentId));
+    const s = suggestion(currentId);
     if (s.type === "none") return;
     if (mode === "grap" && s.type !== "punish") return;
     const id = currentId;
@@ -412,7 +495,6 @@
   function setMode(m) {
     if (!MODES[m]) return false;
     mode = m;
-    localStorage.setItem("mh_mode3", m);
     armedId = null;
     clearTimeout(armedTimer);
     if (m === "grap") autoMode = true;
@@ -616,7 +698,38 @@
     document.querySelector(".pos-3-4")?.click();
     document.querySelector(".pos-4-4")?.click();
   }
-  async function doPunish(path, colorIndex) {
+  const NAMED_RGB = {
+    red: [ 200, 40, 40 ],
+    orange: [ 240, 160, 40 ],
+    yellow: [ 230, 210, 40 ],
+    green: [ 40, 170, 60 ],
+    blue: [ 40, 100, 220 ],
+    purple: [ 150, 60, 200 ],
+    grey: [ 130, 130, 130 ],
+    gray: [ 130, 130, 130 ],
+    black: [ 20, 20, 20 ]
+  };
+  const COLOR_ALIAS = {
+    "красн": "red",
+    "оранж": "orange",
+    "жёлт": "yellow",
+    "желт": "yellow",
+    "зелён": "green",
+    "зелен": "green",
+    "син": "blue",
+    "голуб": "blue",
+    "фиолет": "purple",
+    "сер": "grey",
+    "чёрн": "black",
+    "черн": "black"
+  };
+  function colorKey(name) {
+    const n = (name || "").toLowerCase();
+    for (const k in NAMED_RGB) if (n.includes(k)) return k;
+    for (const a in COLOR_ALIAS) if (n.includes(a)) return COLOR_ALIAS[a];
+    return "";
+  }
+  async function doPunish(path, colorName, colorIndex) {
     (await waitFor(".color_red_live")).click();
     (await waitFor(".ant-cascader-picker")).click();
     for (const step of path) {
@@ -626,16 +739,47 @@
     (await waitFor(".violation-grades-input .ant-select-selection__rendered")).click();
     await waitFor(".color-dot");
     const dots = [ ...document.querySelectorAll(".color-dot") ].filter(isVisible);
-    if (!dots[colorIndex]) throw new Error("Нет .color-dot №" + colorIndex);
-    dots[colorIndex].click();
+    if (!dots.length) throw new Error("Список цветов не найден");
+    const rowOf = d => d.closest('li,[role="option"],.ant-select-item,.ant-select-dropdown-menu-item') || d.parentElement || d;
+    const textOf = d => (rowOf(d).textContent || "").toLowerCase().trim();
+    const rgbOf = d => {
+      const m = getComputedStyle(d).backgroundColor.match(/\d+/g);
+      return m ? m.map(Number) : null;
+    };
+    const nearRgb = (d, want) => {
+      const g = rgbOf(d);
+      if (!g) return false;
+      return Math.abs(g[0] - want[0]) + Math.abs(g[1] - want[1]) + Math.abs(g[2] - want[2]) < 170;
+    };
+    let pick = null;
+    const want = norm(colorName);
+    if (want) {
+      const w = want.toLowerCase();
+      pick = dots.find(d => textOf(d).includes(w));
+      if (!pick) {
+        const w0 = w.split(/\s+/)[0];
+        pick = dots.find(d => textOf(d).includes(w0));
+      }
+      if (!pick) {
+        const key = colorKey(want);
+        if (key) pick = dots.find(d => nearRgb(d, NAMED_RGB[key]));
+      }
+      if (!pick) throw new Error("Цвет «" + want + "» не найден в списке");
+    } else {
+      pick = dots.find(d => PUNISH_COLOR_RE.test(textOf(d)));
+      if (!pick) pick = dots.find(d => nearRgb(d, NAMED_RGB.red));
+      if (!pick) pick = dots[colorIndex];
+      if (!pick) throw new Error("Красный цвет не найден");
+    }
+    (rowOf(pick) || pick).click();
     await sleep(400);
     if (!await clickOk(PUNISH_OK_WAIT_MS)) throw new Error("Не получилось нажать OK");
   }
   async function runAction(type) {
     if (busy || currentDone || currentId == null) return;
-    const s = suggestion(lookup(currentId));
+    const s = suggestion(currentId);
     if (type === "punish" && s.type !== "punish") {
-      setStatus("Для бана нет причины в таблице — решайте вручную", true);
+      setStatus("По таблице бана нет (нет цвета в S) — решайте вручную", true);
       return;
     }
     busy = true;
@@ -645,9 +789,9 @@
         doIgnore();
         setStatus("Ignore нажат");
       } else {
-        setStatus("Punish: " + s.reason + "…");
-        await doPunish([ s.reason ], PUNISH_COLOR);
-        setStatus("Punish + OK выполнен: " + s.reason);
+        setStatus("Punish: " + s.reason + (s.color ? " / " + s.color : "") + "…");
+        await doPunish([ s.reason ], s.color, PUNISH_COLOR);
+        setStatus("Punish + OK: " + s.reason + (s.color ? " (" + s.color + ")" : ""));
       }
       currentDone = true;
       render();
@@ -675,6 +819,11 @@
       setPanelVisible(true);
       return;
     }
+    if (e.key === "0") {
+      e.preventDefault();
+      scrollCase();
+      return;
+    }
     if (e.key.length === 1 && /[a-z.]/i.test(e.key)) {
       secretBuf = (secretBuf + e.key.toLowerCase()).slice(-SECRET.length);
       if (secretBuf === SECRET) {
@@ -684,11 +833,6 @@
       }
     }
     if (mode === "min") {
-      if (e.key === "0") {
-        e.preventDefault();
-        scrollCase();
-        return;
-      }
       if (e.key === " ") {
         e.preventDefault();
         disarm();
@@ -697,7 +841,7 @@
       if (e.key === "Enter") {
         e.preventDefault();
         if (currentId == null || currentDone) return;
-        const s = suggestion(lookup(currentId));
+        const s = suggestion(currentId);
         if (s.type === "punish" && norm(armedId) !== norm(currentId)) {
           armedId = currentId;
           clearTimeout(armedTimer);
@@ -726,9 +870,9 @@
           setStatus("Авто остановлено (пробел). * — включить снова");
           render();
         }
-        const row = lookup(currentId);
-        if (!row || !row.ban) return;
-        navigator.clipboard.writeText(row.ban.split(",").pop().trim()).then(() => setStatus("Скопировано")).catch(() => setStatus("Не удалось скопировать", true));
+        const s = suggestion(currentId);
+        if (s.type !== "punish") return;
+        navigator.clipboard.writeText(s.reason).then(() => setStatus("Скопировано: " + s.reason)).catch(() => setStatus("Не удалось скопировать", true));
       }
       if (e.key === "*") {
         autoMode = true;
@@ -743,7 +887,7 @@
       }
       if (e.key === "Enter") {
         e.preventDefault();
-        const s = suggestion(lookup(currentId));
+        const s = suggestion(currentId);
         if (s.type === "none") setStatus("Кейса нет в таблице — решайте вручную"); else runAction(s.type);
       }
     }
