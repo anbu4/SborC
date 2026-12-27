@@ -1,7 +1,368 @@
 (() => {
+"use strict";
+
+// ########## ОБЩЕЕ: какая страница открыта ##########
+if (window.__bigoAll) {
+  console.warn("Скрипт уже запущен. Чтобы запустить заново, обнови страницу.");
+  return;
+}
+window.__bigoAll = true;
+
+// Страница статистики = видна таблица с колонками Operator и Sampling amount.
+function isStatsPage() {
+  const names = new Set();
+  for (const th of document.querySelectorAll("thead th")) {
+    if (th.getClientRects().length) names.add(th.textContent.replace(/\s+/g, " ").trim().toLowerCase());
+  }
+  return names.has("operator") && names.has("sampling amount");
+}
+
+// Один таймер на весь скрипт. Части узнают только о смене страницы.
+const listeners = [];
+const onPage = (fn) => listeners.push(fn);
+let lastPage = null;
+let leaving = 0;
+function checkPage() {
+  if (document.hidden) return; // вкладка не на экране, не тратим ресурсы
+  const stats = isStatsPage();
+  if (stats === lastPage) {
+    leaving = 0;
+    return;
+  }
+  // Таблица может мигнуть при загрузке: уход со статистики подтверждаем дважды.
+  if (lastPage && ++leaving < 2) return;
+  leaving = 0;
+  lastPage = stats;
+  listeners.forEach((fn) => fn(stats));
+}
+
+// ########## ЧАСТЬ 1: статистика ##########
+(function () {
+  'use strict';
+
+  // ===== КУСОК 1. Какие колонки брать и в каком порядке =====
+  // Слева имя колонки на сайте, справа имя в твоей таблице.
+  // Поменять порядок = поменять строки местами.
+  // Для общей таблицы (строка Total):
+  const COLUMNS = [
+    ['Sampling amount', 'Samples'],
+    ['Error amount', 'errors'],
+    ['Accuracy', 'Accuracy'],
+    ['Missed violation volume', 'Pure missed error'],
+    ['Pure missed rate', 'Pure missed%'],
+    ['Total Wrong Punishment Amount', 'Total wrong punishment error'],
+    ['Total Wrong Punishment Rate', 'Total wrong punishment%'],
+  ];
+  // Для таблицы модераторов:
+  const MOD_COLUMNS = [
+    ['Operator', 'Moderator'],
+    ['Sampling amount', 'Sample Amount'],
+    ['Error amount', 'errors Statistics'],
+    ['Accuracy', 'Accuracy'],
+    ['Pure missed rate', 'Pure missed rate'],
+    ['Total Wrong Punishment Rate', 'Total Wrong Punishment Rate'],
+  ];
+  const MOD_ROWS = 7; // сколько строк для людей в блоке одного дня
+
+  // ===== КУСОК 2. Мелкие помощники =====
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const clean = (el) => el.textContent.replace(/\s+/g, ' ').trim();
+  const isVisible = (el) => el.getClientRects().length > 0;
+
+  // Копирование: в Tampermonkey его командой, в консоли через невидимое поле.
+  function copyText(text) {
+    if (typeof GM_setClipboard === 'function') {
+      GM_setClipboard(text, 'text');
+      return true;
+    }
+    const field = document.createElement('textarea');
+    field.value = text;
+    field.style.cssText = 'position:fixed;top:0;left:0;opacity:0';
+    document.body.appendChild(field);
+    field.select();
+    const ok = document.execCommand('copy');
+    field.remove();
+    return ok;
+  }
+
+  // ===== КУСОК 3. Найти таблицу и прочитать её =====
+  // Колонки ищем по названию, а не по номеру.
+  function readTable() {
+    const boxes = [...document.querySelectorAll('.ant-table-wrapper, .ant-table, table')];
+    for (const box of boxes) {
+      if (!isVisible(box)) continue;
+      const headers = [...box.querySelectorAll('thead th')].map((th) => clean(th).toLowerCase());
+      if (!headers.includes('operator') || !headers.includes('sampling amount')) continue;
+      const rows = [...box.querySelectorAll('tbody tr')]
+        .map((tr) => [...tr.children].map(clean))
+        .filter((cells) => cells.length === headers.length && cells.some(Boolean));
+      return { headers, rows };
+    }
+    return null;
+  }
+
+  // Берёт из строки сайта нужные колонки в нужном порядке.
+  function pick(table, row, columns) {
+    return columns.map(([siteName]) => {
+      const at = table.headers.indexOf(siteName.toLowerCase());
+      if (at === -1) throw new Error('На странице нет колонки «' + siteName + '». Проверь custom columns.');
+      return row[at];
+    });
+  }
+
+  function takeTotal(table) {
+    const nameAt = table.headers.indexOf('operator');
+    const row = table.rows.find((cells) => cells[nameAt].toLowerCase() === 'total');
+    return row ? pick(table, row, COLUMNS) : null;
+  }
+
+  // Все строки, кроме Total, это модераторы.
+  function takeModerators(table) {
+    const nameAt = table.headers.indexOf('operator');
+    return table.rows
+      .filter((cells) => cells[nameAt] && cells[nameAt].toLowerCase() !== 'total')
+      .map((cells) => pick(table, cells, MOD_COLUMNS));
+  }
+
+  // Проверка: сумма Samples по людям должна совпасть с Total.
+  function checkModerators(values, mods) {
+    if (!mods.length) return 'модераторов нет';
+    const number = (text) => Number(String(text).replace(/[^\d.-]/g, ''));
+    const sum = mods.reduce((all, mod) => all + number(mod[1]), 0);
+    const notes = [];
+    if (values && sum !== number(values[0])) {
+      notes.push('по людям ' + sum + ', а в Total ' + values[0] + '. Возможно, список на нескольких страницах');
+    }
+    if (mods.length > MOD_ROWS) {
+      notes.push('людей ' + mods.length + ', а строк в блоке ' + MOD_ROWS + '. Сначала добавь строки над total');
+    }
+    return notes.join('; ');
+  }
+
+  // ===== КУСОК 4. Вкладки дней =====
+  function dayTabs() {
+    const tabs = new Map();
+    for (const el of document.querySelectorAll('.ant-tabs-tab, [role="tab"]')) {
+      const found = clean(el).match(/^\d{4}-\d{2}-\d{2}/);
+      if (found && isVisible(el) && !tabs.has(found[0])) tabs.set(found[0], el);
+    }
+    return tabs;
+  }
+
+  const isActive = (el) =>
+    /(^|\s)ant-tabs-tab-active(\s|$)/.test(el.className) ||
+    el.getAttribute('aria-selected') === 'true' ||
+    !!el.querySelector('[aria-selected="true"]');
+
+  const isLoading = () => [...document.querySelectorAll('.ant-spin-spinning')].some(isVisible);
+
+  // Открывает день и ждёт, пока цифры загрузятся и перестанут меняться.
+  async function openDay(date, previous) {
+    const tab = dayTabs().get(date);
+    if (!tab) throw new Error('Пропала вкладка ' + date);
+    if (!isActive(tab)) (tab.querySelector('.ant-tabs-tab-btn') || tab).click();
+
+    const start = Date.now();
+    let last = null;
+    let stableSince = start;
+    while (Date.now() - start < 20000) {
+      await sleep(150);
+      const table = readTable();
+      const now = JSON.stringify(table);
+      if (now !== last) {
+        last = now;
+        stableSince = Date.now();
+      }
+      const current = dayTabs().get(date);
+      const ready = table && current && isActive(current) && !isLoading() && Date.now() - stableSince > 700;
+      if (!ready) continue;
+      // Всё как в прошлом дне? Возможно, сайт ещё не обновился: ждём дольше.
+      const same = now === previous;
+      if (same && Date.now() - start < 5000) continue;
+      return { table, text: now, same };
+    }
+    throw new Error('День ' + date + ' не загрузился за 20 секунд');
+  }
+
+  // ===== КУСОК 5. Собрать все дни по порядку =====
+  function allDates(first, last) {
+    const list = [];
+    const day = new Date(first + 'T00:00:00Z');
+    while (day.toISOString().slice(0, 10) <= last) {
+      list.push(day.toISOString().slice(0, 10));
+      day.setUTCDate(day.getUTCDate() + 1);
+    }
+    return list;
+  }
+
+  // Память скрипта: сюда складываются дни из всех поисков (сайт даёт по 4 дня).
+  // Живёт, пока страница открыта. Обновил страницу = память пустая.
+  const memory = new Map();
+
+  async function collect(onStep) {
+    const tabs = dayTabs();
+    const dates = [...tabs.keys()].sort();
+    if (!dates.length) throw new Error('Не вижу вкладок с датами. Сначала нажми Search.');
+    // Запоминаем, что на экране сейчас, чтобы не принять старые цифры за новые.
+    let previous = isActive(tabs.get(dates[0])) ? null : JSON.stringify(readTable());
+    const fresh = [];
+    for (const date of dates) {
+      onStep(date);
+      const day = await openDay(date, previous);
+      previous = day.text;
+      const values = takeTotal(day.table);
+      let note = '';
+      if (!values) note = 'нет строки Total, строка будет пустой';
+      else if (day.same) note = 'цифры как на прошлой вкладке, проверь';
+      const mods = takeModerators(day.table);
+      let modNote = checkModerators(values, mods);
+      if (day.same) modNote = [modNote, 'цифры как на прошлой вкладке, проверь'].filter(Boolean).join('; ');
+      const old = memory.get(date);
+      if (old && (String(old.values) !== String(values) || String(old.mods) !== String(mods))) {
+        modNote = [modNote, 'раньше за этот день были другие цифры'].filter(Boolean).join('; ');
+        note = 'раньше за этот день были другие цифры. Другой Assigned Task?';
+      }
+      fresh.push({ date, values, note, mods, modNote });
+    }
+    // Сохраняем только если все дни прочитались без ошибок.
+    fresh.forEach((day) => memory.set(day.date, day));
+  }
+
+  // Все накопленные дни подряд; пропущенный день = пустая строка.
+  function collectedDays() {
+    const dates = [...memory.keys()].sort();
+    return allDates(dates[0], dates[dates.length - 1]).map((date) =>
+      memory.get(date) || { date, values: null, note: 'день ещё не собран, строка будет пустой', mods: null });
+  }
+
+  // ===== КУСОК 6. Окно проверки и копирование =====
+  function add(parent, tag, text, css) {
+    const el = document.createElement(tag);
+    if (text) el.textContent = text;
+    if (css) el.style.cssText = css;
+    parent.appendChild(el);
+    return el;
+  }
+
+  const CELL = 'border:1px solid #999;padding:4px 8px;text-align:center';
+  const BTN = 'padding:8px 16px;margin:0 8px 8px 0;cursor:pointer;color:#111;background:#eee;border:1px solid #888;border-radius:4px';
+
+  function addButton(parent, text, onClick) {
+    const el = add(parent, 'button', text, BTN);
+    el.onclick = () => onClick(el);
+    return el;
+  }
+
+  function addTable(parent, names, rows) {
+    const table = add(parent, 'table', '', 'border-collapse:collapse;margin:8px 0');
+    const head = add(table, 'tr');
+    names.forEach((name) => add(head, 'th', name, CELL));
+    for (const { cells, yellow } of rows) {
+      const tr = add(table, 'tr', '', yellow ? 'background:#ffe9a8' : '');
+      cells.forEach((text) => add(tr, 'td', text, CELL));
+    }
+  }
+
+  function copyRows(el, rows) {
+    const ok = copyText(rows.map((cells) => cells.join('\t')).join('\n'));
+    el.textContent = ok ? 'Готово, теперь Ctrl+V в таблице' : 'Не скопировалось, нажми ещё раз';
+    if (ok) el.style.background = '#b7ebb0';
+  }
+
+  const emptyRow = (columns) => columns.map(() => '');
+
+  // Вид 1: строка Total за все дни, одна вставка.
+  function drawTotal(parent, days) {
+    add(parent, 'p', 'Вставляй в ячейку Samples напротив даты ' + days[0].date);
+    addButton(parent, 'Скопировать Total', (el) =>
+      copyRows(el, days.map((day) => day.values || emptyRow(COLUMNS))));
+    addTable(parent, ['Дата', ...COLUMNS.map((c) => c[1]), 'Заметка'], days.map((day) => ({
+      cells: [day.date, ...(day.values || emptyRow(COLUMNS)), day.note],
+      yellow: !!day.note,
+    })));
+  }
+
+  // Вид 2: модераторы, на каждый день своя кнопка.
+  function drawModerators(parent, days) {
+    add(parent, 'p', 'Вставляй в первую ячейку под Moderator в блоке этого дня');
+    for (const day of days.filter((d) => d.mods)) {
+      const part = add(parent, 'div', '', 'border-top:2px solid #999;padding-top:8px;margin-top:8px');
+      const label = day.date.slice(8) + '.' + day.date.slice(5, 7);
+      if (day.mods.length) {
+        addButton(part, 'Скопировать ' + label, (el) => {
+          const rows = [...day.mods];
+          while (rows.length < MOD_ROWS) rows.push(emptyRow(MOD_COLUMNS));
+          copyRows(el, rows);
+          el.textContent = label + ': ' + el.textContent;
+        });
+      } else {
+        add(part, 'b', label);
+      }
+      if (day.modNote) add(part, 'div', 'Внимание: ' + day.modNote, 'background:#ffe9a8;padding:6px');
+      if (day.mods.length) {
+        addTable(part, MOD_COLUMNS.map((c) => c[1]), day.mods.map((cells) => ({ cells })));
+      }
+    }
+  }
+
+  let openBox = null;
+  function showResult(days) {
+    if (openBox) openBox.remove();
+    const box = add(document.body, 'div', '',
+      'position:fixed;top:5%;left:5%;right:5%;max-height:85%;overflow:auto;z-index:100000;' +
+      'background:#fff;color:#111;padding:16px;border-radius:8px;box-shadow:0 0 30px #000;font:14px Arial');
+    openBox = box;
+    add(box, 'p', 'Собрано дней: ' + memory.size + '. Проверь цифры перед вставкой.', 'font-weight:bold');
+    const top = add(box, 'div');
+    const body = add(box, 'div');
+    const show = (draw) => {
+      body.textContent = '';
+      draw(body, days);
+      totalTab.style.fontWeight = draw === drawTotal ? 'bold' : 'normal';
+      modTab.style.fontWeight = draw === drawModerators ? 'bold' : 'normal';
+    };
+    const totalTab = addButton(top, 'Total', () => show(drawTotal));
+    const modTab = addButton(top, 'Модераторы', () => show(drawModerators));
+    addButton(top, 'Закрыть, собрать ещё дни', () => box.remove());
+    addButton(top, 'Очистить (новая таблица)', () => {
+      memory.clear();
+      box.remove();
+    });
+    show(drawTotal);
+  }
+
+  // ===== КУСОК 7. Кнопка на странице =====
+  const LABEL = 'Собрать дни';
+  const button = add(document.body, 'button', LABEL,
+    'display:none;position:fixed;right:24px;bottom:24px;z-index:99999;padding:12px 18px;' +
+    'background:#1677ff;color:#fff;border:0;border-radius:8px;font:14px Arial;cursor:pointer');
+  button.id = 'bigo-stats-button';
+  button.onclick = async () => {
+    button.disabled = true;
+    try {
+      await collect((date) => { button.textContent = 'Читаю ' + date + '...'; });
+      showResult(collectedDays());
+    } catch (error) {
+      alert('Эти дни не добавлены. ' + error.message);
+    } finally {
+      button.disabled = false;
+      button.textContent = LABEL;
+    }
+  };
+  // Кнопка видна только на странице статистики.
+  onPage((stats) => {
+    button.style.display = stats || button.disabled ? 'block' : 'none';
+  });
+})();
+
+// ########## ЧАСТЬ 2: панель банов ##########
+(() => {
   "use strict";
   const menu = document.querySelector(".user-dropdown-menu");
-  if (!menu || !/0003|0007/.test(menu.innerText)) return;
+  if (!menu || !/0003|0007/.test(menu.innerText)) {
+    console.warn("Панель банов не запущена: в меню сайта не найден номер 0003 или 0007.");
+    return;
+  }
   const COLUMNS = {
     id: "A",
     ban: "Q",
@@ -351,7 +712,7 @@
   document.body.appendChild(panel);
   function setPanelVisible(v) {
     panelVisible = v;
-    panel.style.display = v ? "block" : "none";
+    panel.style.display = v && !isStatsPage() ? "block" : "none";
   }
   setPanelVisible(panelVisible);
   function setStatus(text, isError) {
@@ -778,7 +1139,7 @@
     if (!await clickOk(PUNISH_OK_WAIT_MS)) throw new Error("Не получилось нажать OK");
   }
   async function runAction(type) {
-    if (busy || currentDone || currentId == null) return;
+    if (busy || currentDone || currentId == null || isStatsPage()) return;
     const s = suggestion(currentId);
     if (type === "punish" && s.type !== "punish") {
       setStatus("По таблице бана нет — решайте вручную", true);
@@ -805,7 +1166,7 @@
   }
   const isTyping = el => el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable);
   document.addEventListener("keydown", e => {
-    if (modal || isTyping(e.target)) return;
+    if (modal || isTyping(e.target) || isStatsPage()) return;
     if (e.code === TOGGLE_KEY_CODE && !e.ctrlKey && !e.altKey && !e.metaKey) {
       e.preventDefault();
       setPanelVisible(!panelVisible);
@@ -894,12 +1255,37 @@
       }
     }
   });
-  loadTable().then(t => {
-    table = t;
-    render();
-  }).catch(e => {
-    setStatus("Ошибка БД: " + e.message, true);
-    render();
+  // Excel читаем один раз и только когда ушли со страницы статистики.
+  let loaded = false;
+  function loadOnce() {
+    if (loaded) return;
+    loaded = true;
+    loadTable().then(t => {
+      table = t;
+      render();
+      scheduleAuto();
+    }).catch(e => {
+      setStatus("Ошибка БД: " + e.message, true);
+      render();
+    });
+  }
+  onPage(stats => {
+    if (stats) {
+      // На статистике панель спрятана, а авто выключено.
+      autoMode = false;
+      clearTimeout(autoTimer);
+      closeModeWindow();
+      panel.style.display = "none";
+    } else {
+      loadOnce();
+      setPanelVisible(panelVisible);
+      if (table) render();
+    }
   });
   if (window.__lastFirstRemark != null) onNewCase(window.__lastFirstRemark);
+})();
+
+checkPage();
+setInterval(checkPage, 1000);
+console.log("Скрипт запущен.");
 })();
