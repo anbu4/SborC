@@ -25,10 +25,8 @@
   const CASE_SCROLL_SELECTOR = "";
   const CASE_SCROLL_STEP = .85;
   const MODES = {
-    min: "min — Пробел ban / Enter ignore",
-    normal: "обычный",
-    grap: "grap — авто только бан",
-    soft: "soft — Enter ignore / Пробел ban"
+    min: "ручной",
+    normal: "авто"
   };
   async function unzip(buffer) {
     const bytes = new Uint8Array(buffer);
@@ -221,7 +219,6 @@
   let secretBuf = "";
   let modal = null;
   let panelVisible = mode === "min";
-  if (mode === "grap") autoMode = true;
   const norm = v => v == null ? "" : String(v).trim();
   const sec = ms => +(ms / 1000).toFixed(1);
   const randomDelay = () => Math.round(delayMin + Math.random() * (delayMax - delayMin));
@@ -258,14 +255,11 @@
     if (row.ban === "" || row.ban.includes(IGNORE_TEXT)) return {
       type: "ignore"
     };
-    const color = rowColor(row);
-    if (!color) return {
-      type: "ignore"
-    };
+    // Бан определяем по столбцу Q. Если S пустая, это бан без цвета: color = "".
     return {
       type: "punish",
       reason: row.ban.split(",").at(-1).trim(),
-      color: color
+      color: rowColor(row)
     };
   }
   function suggestion(id) {
@@ -399,19 +393,12 @@
     title.textContent = "ID: " + currentId;
     const lines = infoLines(currentId);
     lines.push("");
-    if (mode === "soft") {
-      lines.push("Enter → Ignore");
-      lines.push(s.type === "punish" ? "Пробел → Ban: " + s.reason : "Пробел → Ban (причины нет в таблице)");
-    } else if (mode === "grap") {
-      if (s.type === "punish") lines.push("Авто → Ban: " + s.reason);
-      if (s.type === "ignore") lines.push("Ignore — сделайте вручную");
-    } else {
-      if (s.type === "ignore") lines.push("Enter → Ignore");
-      if (s.type === "punish") lines.push("Enter → Punish: " + s.reason);
-    }
+    if (s.type === "punish" && !s.color) lines.push("Бан без цвета (авто пропустит)");
+    if (s.type === "ignore") lines.push("Enter → Ignore");
+    if (s.type === "punish") lines.push("Enter → Punish: " + s.reason);
     if (currentDone) lines.push("", "✔ уже выполнено");
     lines.push("", "Режим: " + MODES[mode]);
-    if (mode !== "soft") lines.push("Авто: " + (autoMode ? "ВКЛ (" + delayText() + ")" : "выкл"));
+    lines.push("Авто: " + (autoMode ? "ВКЛ (" + delayText() + ")" : "выкл"));
     body.textContent = lines.join("\n");
   }
   async function findColorColumn(buf) {
@@ -481,24 +468,29 @@
   }
   function scheduleAuto() {
     clearTimeout(autoTimer);
-    if (!autoMode || mode === "soft" || mode === "min" || currentId == null || currentDone) return;
+    if (!autoMode || mode === "min" || currentId == null || currentDone) return;
     const s = suggestion(currentId);
     if (s.type === "none") return;
-    if (mode === "grap" && s.type !== "punish") return;
+    // Баны без цвета авто не трогает, их решает человек.
+    if (s.type === "punish" && !s.color) {
+      setStatus("Бан без цвета: авто ждёт вас. Enter → Ban", true);
+      return;
+    }
     const id = currentId;
     const d = randomDelay();
     setStatus("Авто через " + sec(d) + " с");
     autoTimer = setTimeout(() => {
-      if (autoMode && mode !== "soft" && mode !== "min" && norm(id) === norm(currentId)) runAction(s.type);
+      if (autoMode && mode !== "min" && norm(id) === norm(currentId)) runAction(s.type);
     }, d);
   }
   function setMode(m) {
+    // Режим можно вписать и по-русски: «ручной» или «авто».
+    m = Object.keys(MODES).find(k => k === m || MODES[k] === m);
     if (!MODES[m]) return false;
     mode = m;
     armedId = null;
     clearTimeout(armedTimer);
-    if (m === "grap") autoMode = true;
-    if (m === "soft" || m === "min") {
+    if (m === "min") {
       autoMode = false;
       clearTimeout(autoTimer);
     }
@@ -527,11 +519,11 @@
       boxShadow: "0 4px 20px rgba(0,0,0,.35)"
     });
     const h = document.createElement("div");
-    h.textContent = "Режим (сейчас: " + mode + ")";
+    h.textContent = "Режим (сейчас: " + MODES[mode] + ")";
     h.style.fontWeight = "bold";
     modal.appendChild(h);
     const cmd = document.createElement("input");
-    cmd.placeholder = "normal / grap / soft";
+    cmd.placeholder = "ручной / авто";
     cmd.style.cssText = "width:100%;margin:8px 0;box-sizing:border-box";
     modal.appendChild(cmd);
     for (const m of Object.keys(MODES)) {
@@ -736,7 +728,17 @@
       (await waitFor("li.ant-cascader-menu-item", step)).click();
       await sleep(150);
     }
-    (await waitFor(".violation-grades-input .ant-select-selection__rendered")).click();
+    const COLOR_FIELD = ".violation-grades-input .ant-select-selection__rendered";
+    if (!norm(colorName)) {
+      // Бан без цвета: поля цвета на сайте нет, сразу OK.
+      await sleep(700);
+      if (isVisible(document.querySelector(COLOR_FIELD))) {
+        throw new Error("Сайт просит цвет, а в таблице его нет. Выберите вручную");
+      }
+      if (!await clickOk(PUNISH_OK_WAIT_MS)) throw new Error("Не получилось нажать OK");
+      return;
+    }
+    (await waitFor(COLOR_FIELD)).click();
     await waitFor(".color-dot");
     const dots = [ ...document.querySelectorAll(".color-dot") ].filter(isVisible);
     if (!dots.length) throw new Error("Список цветов не найден");
@@ -779,7 +781,7 @@
     if (busy || currentDone || currentId == null) return;
     const s = suggestion(currentId);
     if (type === "punish" && s.type !== "punish") {
-      setStatus("По таблице бана нет (нет цвета в S) — решайте вручную", true);
+      setStatus("По таблице бана нет — решайте вручную", true);
       return;
     }
     busy = true;
@@ -852,15 +854,6 @@
         disarm();
         runAction("ignore");
       }
-    } else if (mode === "soft") {
-      if (e.key === "Enter") {
-        e.preventDefault();
-        runAction("ignore");
-      }
-      if (e.key === " ") {
-        e.preventDefault();
-        runAction("punish");
-      }
     } else {
       if (e.key === " ") {
         e.preventDefault();
@@ -872,7 +865,8 @@
         }
         const s = suggestion(currentId);
         if (s.type !== "punish") return;
-        navigator.clipboard.writeText(s.reason).then(() => setStatus("Скопировано: " + s.reason)).catch(() => setStatus("Не удалось скопировать", true));
+        const reason = s.reason;
+        navigator.clipboard.writeText(reason).then(() => setStatus("Скопировано: " + reason)).catch(() => setStatus("Не удалось скопировать", true));
       }
       if (e.key === "*") {
         autoMode = true;
